@@ -1,143 +1,130 @@
-# Car Brochure RAG Assistant
+# BrochureIQ: Car Brochure RAG Assistant
 
-A RAG-based AI assistant that helps users research and compare cars using
-information from their official car brochure PDFs.
+Upload official car brochure PDFs, then ask questions about specs, features and variants, or compare cars side by side. Every answer points to the brochure and page it came from.
 
-## Overview
+Instead of flipping through 30-page PDFs, you ask "How much boot space does the Venue have?" or "Compare the power and torque of the Xpres petrol and the Punch petrol", and check the cited page.
 
-The application allows users to upload or select car brochure PDFs and
-ask questions about vehicle features, specifications, variants, pricing,
-and other information available in the brochures.
+## Features
 
-The system retrieves relevant information from the selected brochures and
-uses an LLM to generate grounded answers with source and page references.
+- **Answers grounded in the brochure**: the model is told to use only the retrieved brochure text, and to say so when the brochures don't contain the answer.
+- **Page-level citations**: each answer lists the brochures and pages it used, and every brochure gets its own colour in the chat.
+- **Compare cars and variants**: attach up to 5 brochures to one chat and ask across all of them.
+- **Tables that survive**: spec tables and feature matrices are extracted as Markdown, so rows and columns stay together. The PDF loader was chosen by measurement (see Results).
+- **Follow-up questions**: "and its mileage?" is rewritten into a standalone question before searching.
+- **Streaming chat app**: sign up and log in, saved chats, stop and retry, a reusable brochure library, dark mode.
 
-## Key Capabilities
-
-- Upload and process car brochure PDFs
-- Ask questions about a specific car
-- Compare information across multiple car brochures
-- Retrieve relevant specifications and features
-- Provide source and page references for answers
-- Support conversational follow-up questions
-## Project structure
+## How it works
 
 ```
-backend/
-  src/
-    app/
-      main.py       FastAPI app: routers, error handlers
-      core/         settings (config.py) and error types
-      routes/       HTTP endpoints, one file per URL prefix (+ deps.py)
-      schemas/      request/response models, one file per router
-      services/     business logic called by the routes
-      db/           SQLAlchemy models and session
-      rag/          PDF indexing and question answering
-    alembic/        database migrations
-    scripts/        one-off commands (init_db)
-  evals/          offline evaluations of each pipeline component (see backend/evals/README.md)
-  goldens/        hand-labelled gold data for the evals
-  data/           brochure PDFs used by the evals (gitignored) + corpus.yaml
-  .env            configuration (copy from .env.sample)
-frontend/src/
-  pages/          one component per route (ChatPage is the main app)
-  components/     UI, grouped by screen area: auth, chat, sidebar, settings, common
-  hooks/          state and data loading
-  api/            backend calls: client.js + one file per resource
-  utils/, constants/
-docker-compose.yml  optional Qdrant server
+Upload   PDF ──► pdfplumber (text + tables as Markdown, per page)
+             ──► split into 1500-char chunks (150 overlap)
+             ──► Gemini embeddings ──► Qdrant (each chunk tagged with its brochure)
+
+Ask      question ──► rewrite follow-up (only if there is chat history)
+                 ──► top 5 chunks, searched only in this chat's brochures
+                 ──► numbered context [1] [2] ... ──► Gemini ──► answer citing [n]
+                 ──► markers stripped, mapped to brochure + page, streamed to the UI
 ```
 
-New to the code? Read [ARCHITECTURE.md](ARCHITECTURE.md): how a request
-flows through the layers, and where to put each kind of change.
+Users, chats, messages and the brochure list live in MySQL. Chunks and embeddings live in Qdrant. The full request flow and where to make each kind of change is in [ARCHITECTURE.md](ARCHITECTURE.md).
 
-## Running locally
+## Results
 
-Commands are for PowerShell on Windows. Use `python -m <tool>` rather than
-`uvicorn`, `alembic` or `pip` directly: Windows Smart App Control blocks the
-unsigned `.exe` launchers that pip puts in `.venv\Scripts\`.
+The PDF loader decides whether a table value reaches the index at all, so it was evaluated first. Six loaders were scored on 65 facts read by hand off 5 real brochures (spec values, multi-engine rows, feature matrices, prose):
 
-### Prerequisites
+| Loader | Score | Value recall | Row integrity | Speed (s / page) |
+|---|---|---|---|---|
+| **pdfplumber (used)** | **0.98** | 100% | 96% | 0.05 |
+| pdfplumber, tables deduplicated | 0.96 | 100% | 93% | 0.05 |
+| pdfplumber, text only | 0.93 | 100% | 89% | 0.05 |
+| PyMuPDF4LLM | 0.92 | 98% | 89% | 0.43 |
+| Docling | 0.85 | 100% | 74% | 2.65 |
+| Unstructured | 0.59 | 85% | 37% | 4.66 |
 
-- Python 3.14
-- Node.js (for the frontend)
-- A MySQL server
-- A Gemini API key
+Score = 0.2 × text recall + 0.3 × value recall + 0.5 × row integrity. "Row integrity" means a row label and its values stay on one line. Full report with a fact-by-fact grid: [document loader report](backend/evals/document_loader/results/report.md).
 
-Qdrant (the vector store) runs inside the backend process by default, so no
-docker is needed.
+The repo also has evals for retrieval, generation, the full RAG pipeline, answer correctness and completeness, built on [DeepEval](https://deepeval.com) with 64 hand-labelled questions. How they work: [backend/evals/README.md](backend/evals/README.md).
 
-### Backend
+## Tech stack
 
-One-time setup, from the repository root:
+**Backend:** Python · FastAPI · LangChain · Qdrant · MySQL (SQLAlchemy, Alembic) · pdfplumber
+**Models:** Google Gemini (`gemini-embedding-2` for embeddings, `gemini-3.5-flash-lite` for answers)
+**Frontend:** React 19 · Vite · Tailwind CSS · React Router
+**Evals:** DeepEval · Docling · PyMuPDF4LLM · Unstructured
 
-```powershell
+## Quick start
+
+You need Python 3.14, Node.js, a MySQL server and a [Gemini API key](https://aistudio.google.com/apikey). Qdrant runs inside the backend process by default, so no Docker is needed.
+
+**1. Backend**
+
+```bash
 cd backend
 python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r src\requirements.txt
-Copy-Item .env.sample .env
+.venv\Scripts\activate           # macOS/Linux: source .venv/bin/activate
+python -m pip install -r src/requirements.txt
+cp .env.sample .env              # Windows PowerShell: Copy-Item .env.sample .env
 ```
 
-Fill in `backend\.env`:
+Fill in `backend/.env` (see Configuration), then create the database and start the API:
 
-| Variable | Value |
-|---|---|
-| `GOOGLE_API_KEY` | your Gemini API key |
-| `DATABASE_URL` | `mysql+aiomysql://USER:PASSWORD@localhost:3306/specsense` |
-| `QDRANT_URL` | leave empty to run Qdrant in-process (data in `backend\.data\qdrant`); set to `http://localhost:6333` to use the docker compose server instead |
-
-Create the database and tables (again after pulling new migrations):
-
-```powershell
+```bash
 cd src
 python -m scripts.init_db
 python -m alembic upgrade head
-```
-
-Start the API, from `backend\src` with the venv active:
-
-```powershell
 python -m uvicorn app.main:app --reload --port 8000
 ```
 
-Check http://localhost:8000/health; the API docs are at
-http://localhost:8000/docs. Run a single process: with in-process Qdrant
-only one process may open the data folder, so `--reload` is fine but
-`--workers` is not.
+Health check at http://localhost:8000/health, API docs at http://localhost:8000/docs. Run a single process (no `--workers`): in-process Qdrant allows only one process to open its data folder.
 
-### Frontend
+**2. Frontend** (second terminal)
 
-In a second terminal, from the repository root:
-
-```powershell
+```bash
 cd frontend
 npm install
 npm run dev
 ```
 
-Open the URL Vite prints (http://localhost:5173 by default). In dev the UI
-calls the API through Vite's `/api` proxy, which forwards to
-`http://127.0.0.1:8000`; set `VITE_API_BASE_URL` in `frontend\.env` to point it
-elsewhere.
+Open the URL Vite prints (http://localhost:5173 by default). In dev the UI reaches the API through Vite's `/api` proxy; set `VITE_API_BASE_URL` in `frontend/.env` to point it elsewhere.
 
-To open the app on a phone or another device on the same Wi-Fi, run
-`npm run dev -- --host` and open the Network URL Vite prints. The backend can
-stay on localhost; the proxy reaches it from this machine.
+On Windows, `python -m <tool>` is used instead of `uvicorn` or `alembic` directly because Smart App Control can block the unsigned launchers pip creates.
 
-### Qdrant server (optional)
+## Configuration
 
-To use a standalone Qdrant instead of the in-process one:
+Environment variables in `backend/.env`:
 
-```powershell
-docker compose up -d
+| Variable | Required | What it does |
+|---|---|---|
+| `GOOGLE_API_KEY` | yes | Gemini API key |
+| `DATABASE_URL` | yes | e.g. `mysql+aiomysql://USER:PASSWORD@localhost:3306/specsense` |
+| `QDRANT_URL` | no | Empty runs Qdrant in-process (data in `backend/.data/qdrant`). Set to `http://localhost:6333` to use a server |
+| `QDRANT_PATH` | no | Where in-process Qdrant stores data |
+
+To use a standalone Qdrant server, run `docker compose up -d` and set `QDRANT_URL`. Chunks in one store are not visible from the other, so re-upload brochures after switching.
+
+Models, chunk size, number of retrieved chunks (5), and limits (5 PDFs per chat, 20 MB per file) are in `backend/src/app/core/config.py`.
+
+## Project structure
+
+```
+backend/
+├── src/app/
+│   ├── routes/     HTTP endpoints: /auth, /chats, /documents
+│   ├── services/   business rules (limits, ownership)
+│   ├── rag/        indexing.py (PDF -> chunks -> Qdrant), retrieval.py (question -> answer)
+│   ├── db/         SQLAlchemy models and session
+│   └── core/       settings and errors
+├── src/alembic/    database migrations
+├── evals/          offline evaluations, one folder per pipeline component
+└── goldens/        hand-labelled questions and facts for the evals
+frontend/src/       pages, components (auth, chat, sidebar, settings), hooks, api
+docker-compose.yml  optional standalone Qdrant
 ```
 
-and set `QDRANT_URL=http://localhost:6333` in `backend\.env`. Chunks indexed
-in one store are not visible from the other, so re-upload brochures after
-switching.
+## Limitations and roadmap
 
-### Evals
-
-See [backend/evals/README.md](backend/evals/README.md): setup, and how to run
-the document loader, retrieval, generator and RAG Triad evals.
+- Search is vector-only (top 5 chunks). There is no keyword search or reranking yet, so questions that name two cars can pull chunks from the wrong one.
+- Only text-based PDFs are supported. There is no OCR, so a scanned brochure with no text layer can't be indexed.
+- Full-run scores for the retrieval, generation and end-to-end evals are not published yet. The committed reports are small test runs.
+- No automated tests for the API or UI yet.
+- Not deployed. It is set up for local use (MySQL server and a Gemini key needed).
